@@ -27,15 +27,24 @@ import org.gamekins.event.EventHandler
 import org.gamekins.event.user.ChallengeGeneratedEvent
 import org.gamekins.file.FileDetails
 import org.gamekins.file.SourceFileDetails
-import org.gamekins.util.*
+import org.gamekins.file.TestFileDetails
+import org.gamekins.util.CKUtil.getCKMetricsResult
+import org.gamekins.util.Constants
 import org.gamekins.util.Constants.AND_TYPE
 import org.gamekins.util.Constants.Parameters
 import org.gamekins.util.Constants.TRY_CLASS
+import org.gamekins.util.GitUtil
 import org.gamekins.util.GitUtil.HeadCommitCallable
+import org.gamekins.util.JUnitUtil
+import org.gamekins.util.JacocoUtil
+import org.gamekins.util.MutationUtil
+import org.gamekins.util.ParameterUtil
+import org.gamekins.util.SmellUtil
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.io.IOException
-import kotlin.collections.ArrayList
-import kotlin.jvm.Throws
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import kotlin.random.Random
 
 /**
@@ -60,11 +69,33 @@ object ChallengeFactory {
         return weightList[Random.nextInt(weightList.size)]
     }
 
+    private fun chooseNewChallengeType(existingChallenges: Collection<Class<out Challenge>>): Class<out Challenge> {
+
+        val allChallenges = GamePublisherDescriptor.challengesNew
+
+        val availableChallenges = allChallenges.filterKeys { clazz ->
+            !existingChallenges.contains(clazz)
+        }
+        val mapToUse = availableChallenges.ifEmpty { allChallenges }
+
+        val weightList = arrayListOf<Class<out Challenge>>()
+
+        mapToUse.forEach { (clazz, weight) ->
+            repeat(weight) {
+                weightList.add(clazz)
+            }
+        }
+
+        return weightList.random()
+    }
+
     /**
      * Generates all possible challenges for a specific class in the project.
      */
-    fun generateAllPossibleChallengesForClass(selectedClass: SourceFileDetails, parameters: Parameters, user: User,
-                                              listener: TaskListener = TaskListener.NULL): List<Challenge> {
+    fun generateAllPossibleChallengesForClass(
+        selectedClass: SourceFileDetails, parameters: Parameters, user: User,
+        listener: TaskListener = TaskListener.NULL
+    ): List<Challenge> {
         val challenges = arrayListOf<Challenge>()
         var challengeGenerationData = ChallengeGenerationData(parameters, user, selectedClass, listener)
 
@@ -81,7 +112,8 @@ object ChallengeFactory {
         }
 
         JacocoUtil.getNotFullyCoveredMethodEntries(FilePath(selectedClass.jacocoMethodFile)).forEach { method ->
-            challengeGenerationData = ChallengeGenerationData(parameters, user, selectedClass, listener, method = method)
+            challengeGenerationData =
+                ChallengeGenerationData(parameters, user, selectedClass, listener, method = method)
             challenges.add(MethodCoverageChallenge(challengeGenerationData))
         }
 
@@ -110,7 +142,8 @@ object ChallengeFactory {
                 val lastBuildChallenges = property.getCompletedChallenges(parameters.projectName)
                     .filterIsInstance(BuildChallenge::class.java)
                 if (lastBuildChallenges.isNotEmpty()
-                    && System.currentTimeMillis() - lastBuildChallenges.last().getSolved() <= 604800000) return false
+                    && System.currentTimeMillis() - lastBuildChallenges.last().getSolved() <= 604800000
+                ) return false
                 val challenge = BuildChallenge(parameters)
                 val mapUser: User? = GitUtil.mapUser(
                     parameters.workspace.act(HeadCommitCallable(parameters.remote))
@@ -121,8 +154,12 @@ object ChallengeFactory {
                     && !property.getCurrentChallenges(parameters.projectName).contains(challenge)
                 ) {
                     property.newChallenge(parameters.projectName, challenge)
-                    EventHandler.addEvent(ChallengeGeneratedEvent(parameters.projectName, parameters.branch,
-                        property.getUser(), challenge))
+                    EventHandler.addEvent(
+                        ChallengeGeneratedEvent(
+                            parameters.projectName, parameters.branch,
+                            property.getUser(), challenge
+                        )
+                    )
                     listener.logger.println("[Gamekins] Generated new BuildChallenge")
                     user.save()
                     return true
@@ -148,7 +185,7 @@ object ChallengeFactory {
     @Throws(IOException::class, InterruptedException::class)
     fun generateChallenge(
         user: User, parameters: Parameters, listener: TaskListener, files: ArrayList<FileDetails>,
-        cla: FileDetails? = null
+        cla: FileDetails? = null, property: GameUserProperty, firstExecution: Boolean
     ): Challenge {
 
         val workList = ArrayList(files)
@@ -156,16 +193,24 @@ object ChallengeFactory {
         var challenge: Challenge?
         var count = 0
         do {
-            if (count == 5 || workList.isEmpty()) {
+            if (count == 8 || workList.isEmpty()) {
                 listener.logger.println("[Gamekins] No Challenge could be built")
                 //TODO: Generate TestChallenge
                 return DummyChallenge(parameters, Constants.Error.GENERATION)
             }
             count++
 
-            val challengeClass = chooseChallengeType()
+            val currentChallenges = property.getCurrentChallenges(parameters.projectName)
+                .map { it::class.java }
+
+            val challengeClass = if (firstExecution && currentChallenges.size < 4 && count < 5) {
+                chooseNewChallengeType(currentChallenges)
+            } else {
+                chooseChallengeType()
+            }
+
             val selectedFile = cla
-                ?: if (challengeClass.superclass == CoverageChallenge::class.java) {
+                ?: if (challengeClass.superclass == CoverageChallenge::class.java && challengeClass != MockChallenge::class.java && challengeClass != IntegrationChallenge::class.java && challengeClass != ExceptionCoverageChallenge::class.java) {
                     val tempList = ArrayList(workList.filterIsInstance<SourceFileDetails>())
                     tempList.removeIf { details: SourceFileDetails -> details.coverage == 1.0 }
                     tempList.removeIf { details: SourceFileDetails -> !details.filesExists() }
@@ -176,6 +221,45 @@ object ChallengeFactory {
                     selectClass(tempList, initializeRankSelection(tempList))
                 } else if (challengeClass == MutationChallenge::class.java) {
                     val tempList = workList.filterIsInstance<SourceFileDetails>()
+                    if (tempList.isEmpty()) {
+                        challenge = null
+                        continue
+                    }
+                    selectClass(tempList, initializeRankSelection(tempList))
+                } else if (challengeClass == MockChallenge::class.java) {
+                    val sourceFileDetails = workList.filterIsInstance<SourceFileDetails>()
+                    val tempList = filter(sourceFileDetails, ::isServiceClass)
+                    if (sourceFileDetails.isEmpty()) {
+                        challenge = null
+                        continue
+                    }
+                    selectClass(tempList, initializeRankSelection(sourceFileDetails))
+                } else if (challengeClass == IntegrationChallenge::class.java) {
+                    val sourceFileDetails = workList.filterIsInstance<SourceFileDetails>()
+                    val tempList = filter(sourceFileDetails, ::isControllerClass)
+                    if (sourceFileDetails.isEmpty()) {
+                        challenge = null
+                        continue
+                    }
+                    selectClass(tempList, initializeRankSelection(sourceFileDetails))
+                } else if (challengeClass == TestParameterChallenge::class.java) {
+                    val testFileDetailsList = workList.filterIsInstance<TestFileDetails>()
+                    val filteredList = testFileDetailsList.filter { it.testCount > 0 }
+                    if (filteredList.isEmpty()) {
+                        challenge = null
+                        continue
+                    }
+                    selectClass(filteredList, initializeRankSelection(filteredList))
+                } else if (challengeClass == ExceptionCoverageChallenge::class.java) {
+                    val tempList = ArrayList(workList.filterIsInstance<SourceFileDetails>())
+                    tempList.removeIf { details: SourceFileDetails -> details.coverage == 1.0 }
+                    tempList.removeIf { details: SourceFileDetails -> !details.filesExists() }
+                    tempList.removeIf { details: SourceFileDetails ->
+                        !JacocoUtil.verifyExceptionUnitTest(
+                            details,
+                            parameters.workspace
+                        )
+                    }
                     if (tempList.isEmpty()) {
                         challenge = null
                         continue
@@ -195,7 +279,8 @@ object ChallengeFactory {
                     it.first is ClassCoverageChallenge
                             && (it.first).details.fileName == selectedFile.fileName
                             && (it.first)
-                        .details.packageName == selectedFile.packageName }) {
+                        .details.packageName == selectedFile.packageName
+                }) {
                 listener.logger.println(
                     "[Gamekins] Class ${selectedFile.fileName} in package " +
                             "${selectedFile.packageName} was rejected previously"
@@ -211,7 +296,8 @@ object ChallengeFactory {
             if (!storedChallenges.none {
                     it is ClassCoverageChallenge
                             && it.details.fileName == selectedFile.fileName
-                            && it.details.packageName == selectedFile.packageName }) {
+                            && it.details.packageName == selectedFile.packageName
+                }) {
                 listener.logger.println(
                     "[Gamekins] Class ${selectedFile.fileName} in package " +
                             "${selectedFile.packageName} is currently stored"
@@ -226,6 +312,7 @@ object ChallengeFactory {
                 challengeClass == TestChallenge::class.java -> {
                     challenge = generateTestChallenge(data, parameters, listener)
                 }
+
                 challengeClass.superclass == CoverageChallenge::class.java -> {
                     listener.logger.println(
                         TRY_CLASS + selectedFile.fileName + AND_TYPE
@@ -233,14 +320,18 @@ object ChallengeFactory {
                     )
                     challenge = generateCoverageChallenge(data, challengeClass)
                 }
+
                 challengeClass == MutationChallenge::class.java -> {
                     listener.logger.println(
                         TRY_CLASS + selectedFile.fileName + AND_TYPE
                                 + challengeClass
                     )
-                    challenge = generateMutationChallenge(selectedFile as SourceFileDetails, parameters,
-                        listener, user)
+                    challenge = generateMutationChallenge(
+                        selectedFile as SourceFileDetails, parameters,
+                        listener, user
+                    )
                 }
+
                 challengeClass == SmellChallenge::class.java -> {
                     listener.logger.println(
                         TRY_CLASS + selectedFile.fileName + AND_TYPE
@@ -248,6 +339,15 @@ object ChallengeFactory {
                     )
                     challenge = generateSmellChallenge(data, listener)
                 }
+
+                challengeClass == TestParameterChallenge::class.java -> {
+                    listener.logger.println(
+                        TRY_CLASS + selectedFile.fileName + AND_TYPE
+                                + challengeClass
+                    )
+                    challenge = generateParameterChallenge(data, parameters, listener)
+                }
+
                 challengeClass == Challenge::class.java -> challenge = null
                 challengeClass == CoverageChallenge::class.java -> challenge = null
                 else -> {
@@ -256,8 +356,10 @@ object ChallengeFactory {
             }
 
             if (rejectedChallenges.any { it.first == challenge }) {
-                listener.logger.println("[Gamekins] Challenge ${challenge?.toEscapedString()} was already " +
-                        "rejected previously")
+                listener.logger.println(
+                    "[Gamekins] Challenge ${challenge?.toEscapedString()} was already " +
+                            "rejected previously"
+                )
                 challenge = null
             }
 
@@ -310,19 +412,45 @@ object ChallengeFactory {
                         .getConstructor(ChallengeGenerationData::class.java)
                         .newInstance(data)
                 }
+
                 MethodCoverageChallenge::class.java -> {
                     data.method = JacocoUtil.chooseRandomMethod(data.selectedFile, data.parameters.workspace)
                     if (data.method == null) null else challengeClass
                         .getConstructor(ChallengeGenerationData::class.java)
                         .newInstance(data)
                 }
+
+                MockChallenge::class.java -> {
+                    data.method = JacocoUtil.chooseRandomMethod(data.selectedFile, data.parameters.workspace)
+                    if (data.method == null) null else challengeClass
+                        .getConstructor(ChallengeGenerationData::class.java)
+                        .newInstance(data)
+                }
+
+                IntegrationChallenge::class.java -> {
+                    data.method = JacocoUtil.chooseRandomMethod(data.selectedFile, data.parameters.workspace)
+                    if (data.method == null) null else challengeClass
+                        .getConstructor(ChallengeGenerationData::class.java)
+                        .newInstance(data)
+                }
+
                 BranchCoverageChallenge::class.java -> {
-                    data.line = JacocoUtil.chooseRandomLine(data.selectedFile, data.parameters.workspace,
-                        partially = true)
+                    data.line = JacocoUtil.chooseRandomLine(
+                        data.selectedFile, data.parameters.workspace,
+                        partially = true
+                    )
                     if (data.line == null) null else challengeClass
                         .getConstructor(ChallengeGenerationData::class.java)
                         .newInstance(data)
                 }
+
+                ExceptionCoverageChallenge::class.java -> {
+                    data.line = JacocoUtil.chooseExceptionRandomLine(data.selectedFile, data.parameters.workspace)
+                    if (data.line == null) null else challengeClass
+                        .getConstructor(ChallengeGenerationData::class.java)
+                        .newInstance(data)
+                }
+
                 else -> {
                     data.line = JacocoUtil.chooseRandomLine(data.selectedFile, data.parameters.workspace)
                     if (data.line == null) null else challengeClass
@@ -339,15 +467,19 @@ object ChallengeFactory {
      */
     @JvmStatic
     @Suppress("UNUSED_PARAMETER", "unused")
-    fun generateMutationChallenge(fileDetails: SourceFileDetails, parameters: Parameters,
-        listener: TaskListener, user: User) : MutationChallenge? {
+    fun generateMutationChallenge(
+        fileDetails: SourceFileDetails, parameters: Parameters,
+        listener: TaskListener, user: User
+    ): MutationChallenge? {
 
         if (!fileDetails.jacocoSourceFile.exists()) return null
 
         if (!MutationUtil.executePIT(fileDetails, parameters, listener)) return null
 
-        val mutationReport = FilePath(parameters.workspace.channel,
-            parameters.workspace.remote + Constants.Mutation.REPORT_PATH)
+        val mutationReport = FilePath(
+            parameters.workspace.channel,
+            parameters.workspace.remote + Constants.Mutation.REPORT_PATH
+        )
         if (!mutationReport.exists()) return null
         val mutants = mutationReport.readToString().split("\n")
             .filter { it.startsWith("<mutation ") }.filter { !it.contains("status='KILLED'") }
@@ -372,23 +504,13 @@ object ChallengeFactory {
         if (property.getCurrentChallenges(parameters.projectName).size < maxChallenges) {
             listener.logger.println("[Gamekins] Start generating challenges for user ${user.fullName}")
 
-            val userFiles = ArrayList(files)
-            userFiles.removeIf { details: FileDetails ->
-                !details.changedByUsers.contains(GitUtil.GameUser(user))
-            }
+            listener.logger.println("[Gamekins] Generating from files of user ${user.fullName}")
 
-            listener.logger.println("[Gamekins] Found ${userFiles.size} last changed files of user ${user.fullName}")
+            val firstExecution = property.getCurrentChallenges(parameters.projectName).isEmpty()
 
             for (i in property.getCurrentChallenges(parameters.projectName).size until maxChallenges) {
-                if (userFiles.size == 0) {
-                    property.newChallenge(parameters.projectName,
-                        DummyChallenge(parameters, Constants.NOTHING_DEVELOPED))
-                    EventHandler.addEvent(ChallengeGeneratedEvent(parameters.projectName, parameters.branch,
-                        property.getUser(), DummyChallenge(parameters, Constants.Error.GENERATION)))
-                    break
-                }
 
-                generated += generateUniqueChallenge(user, property, parameters, userFiles, listener)
+                generated += generateUniqueChallenge(user, property, parameters, files, listener, firstExecution)
             }
         }
 
@@ -399,7 +521,7 @@ object ChallengeFactory {
      * Generates a [TestChallenge].
      */
     fun generateTestChallenge(data: ChallengeGenerationData, parameters: Parameters, listener: TaskListener)
-    : TestChallenge {
+            : TestChallenge {
 
         data.testCount = JUnitUtil.getTestCount(parameters.workspace)
         data.headCommitHash = parameters.workspace.act(HeadCommitCallable(parameters.remote)).name
@@ -429,7 +551,7 @@ object ChallengeFactory {
      */
     private fun generateUniqueChallenge(
         user: User, property: GameUserProperty, parameters: Parameters, userFiles: ArrayList<FileDetails>,
-        listener: TaskListener
+        listener: TaskListener, firstExecution: Boolean
     ): Int {
         var generated = 0
         try {
@@ -446,7 +568,7 @@ object ChallengeFactory {
                 isChallengeUnique = true
 
                 listener.logger.println("[Gamekins] Started to generate challenge")
-                challenge = generateChallenge(user, parameters, listener, userFiles)
+                challenge = generateChallenge(user, parameters, listener, userFiles, null, property, firstExecution)
 
                 listener.logger.println("[Gamekins] Generated challenge ${challenge.toEscapedString()}")
                 if (challenge is DummyChallenge) break
@@ -463,8 +585,12 @@ object ChallengeFactory {
 
             property.newChallenge(parameters.projectName, challenge)
             listener.logger.println("[Gamekins] Added challenge ${challenge.toEscapedString()}")
-            EventHandler.addEvent(ChallengeGeneratedEvent(parameters.projectName, parameters.branch,
-                property.getUser(), challenge))
+            EventHandler.addEvent(
+                ChallengeGeneratedEvent(
+                    parameters.projectName, parameters.branch,
+                    property.getUser(), challenge
+                )
+            )
             generated++
         } catch (e: Exception) {
             e.printStackTrace(listener.logger)
@@ -512,5 +638,109 @@ object ChallengeFactory {
         }
 
         return selectedClass
+    }
+
+    private fun generateParameterChallenge(
+        data: ChallengeGenerationData,
+        parameters: Parameters,
+        listener: TaskListener
+    ): TestParameterChallenge? {
+
+        val testsName = (data.selectedFile as TestFileDetails).testNames
+
+        val oneTestName = ParameterUtil.getTestName(testsName)
+
+        if (oneTestName.isNullOrEmpty()) {
+            return null
+        }
+
+        val testsCodes = data.selectedFile.codeByTest
+
+        val oneTestCode = ParameterUtil.getTest(oneTestName, testsCodes).toString()
+
+        data.testCount = JUnitUtil.getTestCount(parameters.workspace)
+        data.headCommitHash = parameters.workspace.act(HeadCommitCallable(parameters.remote)).name
+
+        return TestParameterChallenge(oneTestName, oneTestCode, data, data.selectedFile)
+    }
+
+    private fun filter(
+        sourceFileDetails: List<SourceFileDetails>,
+        annotationChecker: (String) -> Boolean
+    ): List<SourceFileDetails> {
+
+        val filteredFilesByCoverage = sourceFileDetails.filter { it.coverage < 0.9 }
+
+        val uniquePaths = mutableSetOf<String>()
+
+        filteredFilesByCoverage.forEach { sourceFile ->
+            sourceFile.file.parentFile?.absolutePath?.let { uniquePaths.add(it) }
+        }
+
+        val shortestPath = uniquePaths.minByOrNull { it.length }
+
+        val decoded = URLDecoder.decode(shortestPath, StandardCharsets.UTF_8)
+
+        val classServiceList = mutableListOf<String>()
+
+        for (i in sourceFileDetails.indices) {
+
+            try {
+
+                val sourceFile = sourceFileDetails[i].jacocoSourceFile
+
+                val document: Document = Jsoup.parse(sourceFile, "UTF-8")
+
+                val code: String = document.select("pre, code").text()
+
+                if (annotationChecker(code)) {
+                    classServiceList.add(sourceFileDetails[i].packageName + "." + sourceFileDetails[i].fileName)
+                }
+
+            } catch (_: Exception) {
+
+            }
+        }
+
+        val ckResultByClass = getCKMetricsResult(decoded)
+
+        val classListCanBeTested = mutableListOf<String>()
+
+        for (i in classServiceList.indices) {
+            val visibleMethodsFromClass = ckResultByClass[classServiceList[i]]?.visibleMethods
+
+            if (!visibleMethodsFromClass.isNullOrEmpty() && visibleMethodsFromClass.any { it.cbo > 0 }) {
+                classListCanBeTested.add(classServiceList[i])
+            }
+
+        }
+
+        val resultSourceFileDetails = mutableListOf<SourceFileDetails>()
+
+        for (i in filteredFilesByCoverage.indices) {
+
+            val fileName = filteredFilesByCoverage[i].packageName + "." + filteredFilesByCoverage[i].fileName
+
+            if (classListCanBeTested.contains(fileName)) {
+                resultSourceFileDetails.add(filteredFilesByCoverage[i])
+            }
+
+
+        }
+
+        return resultSourceFileDetails
+
+    }
+
+    private fun isServiceClass(javaCode: String): Boolean {
+
+        val regex = """\s*@Service\s*""".toRegex()
+
+        return regex.containsMatchIn(javaCode)
+    }
+
+    private fun isControllerClass(javaCode: String): Boolean {
+        val regex = """\s*@(Service|Controller|RestController)\s*""".toRegex()
+        return regex.containsMatchIn(javaCode)
     }
 }

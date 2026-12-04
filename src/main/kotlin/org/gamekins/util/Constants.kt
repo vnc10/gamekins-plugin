@@ -72,11 +72,11 @@ object Constants {
      */
     object Default
     {
-        const val CURRENT_CHALLENGES = 3
+        const val CURRENT_CHALLENGES = 5
 
-        const val CURRENT_QUESTS = 1
+        const val CURRENT_QUESTS = 2
 
-        const val STORED_CHALLENGES = 2
+        const val STORED_CHALLENGES = 4
 
         const val SEARCH_COMMIT_COUNT = 50
 
@@ -84,12 +84,12 @@ object Constants {
                         "<plugin>\n" +
                         "   <groupId>org.pitest</groupId>\n" +
                         "   <artifactId>pitest-maven</artifactId>\n" +
-                        "   <version>1.9.10</version>\n" +
+                        "   <version>1.16.1</version>\n" +
                         "   <dependencies>\n" +
                         "       <dependency>\n" +
                         "           <groupId>org.pitest</groupId>\n" +
                         "           <artifactId>pitest-junit5-plugin</artifactId>\n" +
-                        "           <version>1.1.0</version>\n" +
+                        "           <version>1.2.3</version>\n" +
                         "       </dependency>\n" +
                         "   </dependencies>\n" +
                         "   <configuration>\n" +
